@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import inspect
+import threading
 from typing import Any, Union, Mapping, TypeVar, Callable, Awaitable, cast, overload
 from typing_extensions import Self, override
 
+import anyio
 import httpx2
 
 from ..auth import WorkloadIdentity, X509WorkloadIdentity
@@ -19,7 +21,7 @@ from .._streaming import Stream, AsyncStream
 from ..auth._x509 import is_x509_workload_identity
 from .._exceptions import OpenAIError
 from ._client_auth import _MissingAPIKey
-from .._base_client import DEFAULT_MAX_RETRIES, BaseClient, _merge_headers
+from .._base_client import DEFAULT_MAX_RETRIES, BaseClient, _merge_headers, _RequestBodyReplay
 from .._data_residency import DataResidency
 
 _deployments_endpoints = set(
@@ -46,6 +48,32 @@ _DefaultStreamT = TypeVar("_DefaultStreamT", bound=Union[Stream[Any], AsyncStrea
 # as we don't want to make the `api_key` in the main client Optional
 # and Azure AD tokens may be retrieved on a per-request basis
 API_KEY_SENTINEL = "".join(["<", "missing API key", ">"])
+_AZURE_AD_TOKEN_PLACEHOLDER = "azure-ad-token-provider"
+_AZURE_AD_TOKEN_EXTENSION = "openai_azure_ad_token"
+_AZURE_REQUEST_BODY_REPLAY_EXTENSION = "openai_azure_request_body_replay"
+
+
+class _SyncAzureADTokenFlight:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.token: str | None = None
+        self.error: BaseException | None = None
+
+
+class _AsyncAzureADTokenFlight:
+    def __init__(self) -> None:
+        self.event = anyio.Event()
+        self.token: str | None = None
+        self.error: BaseException | None = None
+
+
+def _validate_azure_ad_token(token: object) -> str:
+    if isinstance(token, str):
+        # Bypass subclass methods before validating or interpolating credentials.
+        token = str.__str__(token)
+    if not isinstance(token, str) or not token:
+        raise ValueError("Expected `azure_ad_token_provider` argument to return a non-empty string.")
+    return token
 
 
 def _has_header(headers: Headers, header: str) -> bool:
@@ -161,6 +189,7 @@ class BaseAzureClient(BaseClient[_HttpxClientT, _DefaultStreamT]):
                 options.url = path_template("/deployments/{model}", model=model) + options.url
 
         request = super()._build_request(options, retries_taken=retries_taken)
+        request.extensions[_AZURE_REQUEST_BODY_REPLAY_EXTENSION] = _RequestBodyReplay(options)
         # HTTPX preserves request extensions through redirects. Scope the hook
         # to this Azure request, including when its HTTP client is shared.
         request.extensions[_AZURE_AUTH_ORIGIN] = _origin(request.url)
@@ -367,6 +396,9 @@ class AzureOpenAI(BaseAzureClient[httpx2.Client, Stream[Any]], OpenAI):
         self._api_version = api_version
         self._azure_ad_token = azure_ad_token
         self._azure_ad_token_provider = azure_ad_token_provider
+        self._azure_ad_token_lock = threading.Lock()
+        self._azure_ad_token_inflight: _SyncAzureADTokenFlight | None = None
+        self._azure_ad_token_recovery: tuple[str, str] | None = None
         self._azure_deployment = azure_deployment if azure_endpoint else None
         self._azure_endpoint = httpx2.URL(azure_endpoint) if azure_endpoint else None
 
@@ -456,21 +488,48 @@ class AzureOpenAI(BaseAzureClient[httpx2.Client, Stream[Any]], OpenAI):
 
     with_options = copy
 
-    def _get_azure_ad_token(self) -> str | None:
+    def _get_azure_ad_token(self, *, refresh_for: str | None = None) -> str | None:
         if self._azure_ad_token is not None:
             return self._azure_ad_token
 
         provider = self._azure_ad_token_provider
-        if provider is not None:
-            token = cast(object, provider())
-            if isinstance(token, str):
-                # Bypass subclass methods before validating or interpolating credentials.
-                token = str.__str__(token)
-            if not isinstance(token, str) or not token:
-                raise ValueError("Expected `azure_ad_token_provider` argument to return a non-empty string.")
-            return token
+        if provider is None:
+            return None
 
-        return None
+        with self._azure_ad_token_lock:
+            if refresh_for is not None:
+                recovery = self._azure_ad_token_recovery
+                if recovery is not None and recovery[0] == refresh_for:
+                    return recovery[1]
+            elif self._azure_ad_token_recovery is not None:
+                self._azure_ad_token_recovery = None
+
+            flight = self._azure_ad_token_inflight
+            owner = flight is None
+            if flight is None:
+                flight = _SyncAzureADTokenFlight()
+                self._azure_ad_token_inflight = flight
+
+        if not owner:
+            flight.event.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.token
+
+        try:
+            token = _validate_azure_ad_token(cast(object, provider()))
+            flight.token = token
+            return token
+        except BaseException as error:
+            flight.error = error
+            raise
+        finally:
+            with self._azure_ad_token_lock:
+                if flight.token is not None and refresh_for is not None:
+                    self._azure_ad_token_recovery = (refresh_for, flight.token)
+                if self._azure_ad_token_inflight is flight:
+                    self._azure_ad_token_inflight = None
+            flight.event.set()
 
     @override
     def _auth_headers(self, security: SecurityOptions) -> dict[str, str]:  # noqa: ARG002
@@ -500,10 +559,13 @@ class AzureOpenAI(BaseAzureClient[httpx2.Client, Stream[Any]], OpenAI):
         options = model_copy(options)
         options.headers = headers
 
-        azure_ad_token = self._get_azure_ad_token()
+        azure_ad_token = self._get_azure_ad_token() if self._azure_ad_token_provider is None else None
         if azure_ad_token is not None:
             if not _has_header(headers, "Authorization"):
                 headers["Authorization"] = f"Bearer {azure_ad_token}"
+        elif self._azure_ad_token_provider is not None:
+            if not _has_header(headers, "Authorization"):
+                headers["Authorization"] = f"Bearer {_AZURE_AD_TOKEN_PLACEHOLDER}"
         elif api_key and api_key != API_KEY_SENTINEL:
             if not _has_header(headers, "api-key"):
                 headers["api-key"] = api_key
@@ -522,6 +584,48 @@ class AzureOpenAI(BaseAzureClient[httpx2.Client, Stream[Any]], OpenAI):
             headers["api-key"] = default_api_key if default_api_key is not None else _MissingAPIKey()
 
         return options
+
+    def _resolve_azure_ad_token_for_request(self, request: httpx2.Request) -> str | None:
+        request_token = request.extensions.get(_AZURE_AD_TOKEN_EXTENSION)
+        if isinstance(request_token, str):
+            return request_token
+        if self._azure_ad_token_provider is None:
+            return None
+        if request.headers.get("Authorization") != f"Bearer {_AZURE_AD_TOKEN_PLACEHOLDER}":
+            return None
+
+        token = self._get_azure_ad_token()
+        if token is None:
+            return None
+        request.headers["Authorization"] = f"Bearer {token}"
+        request.extensions[_AZURE_AD_TOKEN_EXTENSION] = token
+        return token
+
+    @override
+    def _send_with_auth_retry(
+        self,
+        request: httpx2.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Any,
+    ) -> httpx2.Response:
+        token = self._resolve_azure_ad_token_for_request(request)
+        response = super()._send_with_auth_retry(request, stream=stream, retried=retried, **kwargs)
+        if response.status_code != 401 or token is None or retried:
+            return response
+
+        replay = request.extensions.get(_AZURE_REQUEST_BODY_REPLAY_EXTENSION)
+        if not isinstance(replay, _RequestBodyReplay) or not replay.rewind():
+            return response
+
+        response.close()
+        refreshed = self._get_azure_ad_token(refresh_for=token)
+        if refreshed is None:
+            return response
+        request.headers["Authorization"] = f"Bearer {refreshed}"
+        request.extensions[_AZURE_AD_TOKEN_EXTENSION] = refreshed
+        return self._send_with_auth_retry(request, stream=stream, retried=True, **kwargs)
 
     def _configure_realtime_with_api_key(
         self, model: str, extra_query: Query, *, api_key: str
@@ -744,6 +848,9 @@ class AsyncAzureOpenAI(BaseAzureClient[httpx2.AsyncClient, AsyncStream[Any]], As
         self._api_version = api_version
         self._azure_ad_token = azure_ad_token
         self._azure_ad_token_provider = azure_ad_token_provider
+        self._azure_ad_token_lock = anyio.Lock()
+        self._azure_ad_token_inflight: _AsyncAzureADTokenFlight | None = None
+        self._azure_ad_token_recovery: tuple[str, str] | None = None
         self._azure_deployment = azure_deployment if azure_endpoint else None
         self._azure_endpoint = httpx2.URL(azure_endpoint) if azure_endpoint else None
 
@@ -833,23 +940,56 @@ class AsyncAzureOpenAI(BaseAzureClient[httpx2.AsyncClient, AsyncStream[Any]], As
 
     with_options = copy
 
-    async def _get_azure_ad_token(self) -> str | None:
+    async def _get_azure_ad_token(self, *, refresh_for: str | None = None) -> str | None:
         if self._azure_ad_token is not None:
             return self._azure_ad_token
 
         provider = self._azure_ad_token_provider
-        if provider is not None:
+        if provider is None:
+            return None
+
+        async with self._azure_ad_token_lock:
+            if refresh_for is not None:
+                recovery = self._azure_ad_token_recovery
+                if recovery is not None and recovery[0] == refresh_for:
+                    return recovery[1]
+            elif self._azure_ad_token_recovery is not None:
+                self._azure_ad_token_recovery = None
+
+            flight = self._azure_ad_token_inflight
+            owner = flight is None
+            if flight is None:
+                flight = _AsyncAzureADTokenFlight()
+                self._azure_ad_token_inflight = flight
+
+        if not owner:
+            await flight.event.wait()
+            if flight.error is not None:
+                if isinstance(flight.error, anyio.get_cancelled_exc_class()):
+                    return await self._get_azure_ad_token(refresh_for=refresh_for)
+                raise flight.error
+            return flight.token
+
+        try:
+            # Let simultaneously scheduled requests join this flight before a
+            # synchronous provider can complete without yielding.
+            await anyio.sleep(0)
             token = cast(object, provider())
             if inspect.isawaitable(token):
                 token = await token
-            if isinstance(token, str):
-                # Bypass subclass methods before validating or interpolating credentials.
-                token = str.__str__(token)
-            if not isinstance(token, str) or not token:
-                raise ValueError("Expected `azure_ad_token_provider` argument to return a non-empty string.")
+            token = _validate_azure_ad_token(token)
+            flight.token = token
             return token
-
-        return None
+        except BaseException as error:
+            flight.error = error
+            raise
+        finally:
+            async with self._azure_ad_token_lock:
+                if flight.token is not None and refresh_for is not None:
+                    self._azure_ad_token_recovery = (refresh_for, flight.token)
+                if self._azure_ad_token_inflight is flight:
+                    self._azure_ad_token_inflight = None
+            flight.event.set()
 
     @override
     def _auth_headers(self, security: SecurityOptions) -> dict[str, str]:  # noqa: ARG002
@@ -879,10 +1019,13 @@ class AsyncAzureOpenAI(BaseAzureClient[httpx2.AsyncClient, AsyncStream[Any]], As
         options = model_copy(options)
         options.headers = headers
 
-        azure_ad_token = await self._get_azure_ad_token()
+        azure_ad_token = await self._get_azure_ad_token() if self._azure_ad_token_provider is None else None
         if azure_ad_token is not None:
             if not _has_header(headers, "Authorization"):
                 headers["Authorization"] = f"Bearer {azure_ad_token}"
+        elif self._azure_ad_token_provider is not None:
+            if not _has_header(headers, "Authorization"):
+                headers["Authorization"] = f"Bearer {_AZURE_AD_TOKEN_PLACEHOLDER}"
         elif api_key and api_key != API_KEY_SENTINEL:
             if not _has_header(headers, "api-key"):
                 headers["api-key"] = api_key
@@ -901,6 +1044,48 @@ class AsyncAzureOpenAI(BaseAzureClient[httpx2.AsyncClient, AsyncStream[Any]], As
             headers["api-key"] = default_api_key if default_api_key is not None else _MissingAPIKey()
 
         return options
+
+    async def _resolve_azure_ad_token_for_request(self, request: httpx2.Request) -> str | None:
+        request_token = request.extensions.get(_AZURE_AD_TOKEN_EXTENSION)
+        if isinstance(request_token, str):
+            return request_token
+        if self._azure_ad_token_provider is None:
+            return None
+        if request.headers.get("Authorization") != f"Bearer {_AZURE_AD_TOKEN_PLACEHOLDER}":
+            return None
+
+        token = await self._get_azure_ad_token()
+        if token is None:
+            return None
+        request.headers["Authorization"] = f"Bearer {token}"
+        request.extensions[_AZURE_AD_TOKEN_EXTENSION] = token
+        return token
+
+    @override
+    async def _send_with_auth_retry(
+        self,
+        request: httpx2.Request,
+        *,
+        stream: bool,
+        retried: bool = False,
+        **kwargs: Any,
+    ) -> httpx2.Response:
+        token = await self._resolve_azure_ad_token_for_request(request)
+        response = await super()._send_with_auth_retry(request, stream=stream, retried=retried, **kwargs)
+        if response.status_code != 401 or token is None or retried:
+            return response
+
+        replay = request.extensions.get(_AZURE_REQUEST_BODY_REPLAY_EXTENSION)
+        if not isinstance(replay, _RequestBodyReplay) or not replay.rewind():
+            return response
+
+        await response.aclose()
+        refreshed = await self._get_azure_ad_token(refresh_for=token)
+        if refreshed is None:
+            return response
+        request.headers["Authorization"] = f"Bearer {refreshed}"
+        request.extensions[_AZURE_AD_TOKEN_EXTENSION] = refreshed
+        return await self._send_with_auth_retry(request, stream=stream, retried=True, **kwargs)
 
     async def _configure_realtime_with_api_key(
         self, model: str, extra_query: Query, *, api_key: str

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import time
+import asyncio
 import inspect
+import threading
 from typing import Any, NoReturn
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx2
 import pytest
@@ -187,6 +191,134 @@ async def test_provider_refresh_on_retry(asynchronous: bool, awaitable_provider:
         assert calls == 3
     finally:
         await resolve(client.close())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_ad_token_provider_single_flights_inflight_requests_and_refreshes_serially(
+    asynchronous: bool,
+) -> None:
+    requests: list[httpx2.Request] = []
+    calls = 0
+
+    def token() -> str:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return f"fake-token-{calls}"
+
+    async def async_token() -> str:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return f"fake-token-{calls}"
+
+    def send(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json={"object": "list", "data": [], "has_more": False})
+
+    transport = httpx2.MockTransport(send)
+    http_client = httpx2.AsyncClient(transport=transport) if asynchronous else httpx2.Client(transport=transport)
+    cls: Any = AsyncAzureOpenAI if asynchronous else AzureOpenAI
+    client = cls(
+        azure_endpoint="https://azure.test",
+        api_version="2024-02-01",
+        http_client=http_client,
+        azure_ad_token_provider=async_token if asynchronous else token,
+        max_retries=0,
+    )
+    try:
+        if asynchronous:
+            ready = 0
+            all_ready = asyncio.Event()
+
+            async def list_models() -> str:
+                nonlocal ready
+                ready += 1
+                if ready == 8:
+                    all_ready.set()
+                await all_ready.wait()
+                return (await client.models.list()).object
+
+            assert await asyncio.gather(*(list_models() for _ in range(8))) == ["list"] * 8
+        else:
+            barrier = threading.Barrier(8)
+
+            def list_models(_: int) -> str:
+                barrier.wait(timeout=5)
+                return client.models.list().object
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                assert list(executor.map(list_models, range(8))) == ["list"] * 8
+
+        assert calls == 1
+        assert [auth(request.headers) for request in requests] == [expected_auth("azure_ad_token", "fake-token-1")] * 8
+
+        await resolve(client.models.list())
+        assert calls == 2
+        assert auth(requests[-1].headers) == expected_auth("azure_ad_token", "fake-token-2")
+    finally:
+        await resolve(client.close())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_ad_token_provider_refreshes_once_after_401(asynchronous: bool, streaming: bool) -> None:
+    calls = 0
+    request_auth: list[dict[str, str]] = []
+    event_body = (
+        b'data: {"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"synthetic",'
+        b'"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'
+    )
+
+    def token() -> str:
+        nonlocal calls
+        calls += 1
+        return f"fake-token-{calls}"
+
+    async def async_token() -> str:
+        return token()
+
+    def send(request: httpx2.Request) -> httpx2.Response:
+        request_auth.append(auth(request.headers))
+        if len(request_auth) == 1:
+            return httpx2.Response(401, json={"error": {"message": "unauthorized"}})
+        if streaming:
+            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=event_body)
+        return httpx2.Response(200, json={"object": "list", "data": [], "has_more": False})
+
+    transport = httpx2.MockTransport(send)
+    http_client = httpx2.AsyncClient(transport=transport) if asynchronous else httpx2.Client(transport=transport)
+    cls: Any = AsyncAzureOpenAI if asynchronous else AzureOpenAI
+    client = cls(
+        azure_endpoint="https://azure.test",
+        api_version="2024-02-01",
+        http_client=http_client,
+        azure_ad_token_provider=async_token if asynchronous else token,
+        max_retries=0,
+    )
+    try:
+        if streaming:
+            completion = client.chat.completions.create(
+                model="fake-deployment",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=True,
+            )
+            if asynchronous:
+                async with await completion as stream:
+                    assert (await stream.__anext__()).choices[0].delta.content == "hello"
+            else:
+                with completion as stream:
+                    assert next(stream).choices[0].delta.content == "hello"
+        else:
+            assert (await resolve(client.models.list())).object == "list"
+    finally:
+        await resolve(client.close())
+
+    assert calls == 2
+    assert request_auth == [
+        expected_auth("azure_ad_token", "fake-token-1"),
+        expected_auth("azure_ad_token", "fake-token-2"),
+    ]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
