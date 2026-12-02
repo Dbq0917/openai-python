@@ -15,7 +15,13 @@ from .. import OpenAI, AsyncOpenAI
 from ..types import Decision
 from .._compat import model_copy
 from ..types.decision import Usage, Answer, UsageInputTokensDetails, UsageOutputTokensDetails
-from ._tool_lifecycle import CloseStatus, ToolLifecycle, invoke, rotated_idempotency_headers
+from ._tool_lifecycle import (
+    CloseStatus,
+    ToolLifecycle,
+    invoke,
+    rotated_idempotency_headers,
+    suppress_implicit_idempotency_headers,
+)
 from .tool_diagnostics import ToolDiagnosticObserver, emit_tool_diagnostic
 from ..types.decision_create_params import DecisionCreateParams
 from ..types.decision_input_text_param import DecisionInputTextParam
@@ -369,7 +375,11 @@ class DecisionsToolRunner:
                     try:
                         decision = client.decisions.create(
                             **run.request(observation, candidates),
-                            extra_headers=rotated_idempotency_headers(client, None) if step > 0 else None,
+                            extra_headers=(
+                                rotated_idempotency_headers(client, None)
+                                if step > 0
+                                else suppress_implicit_idempotency_headers(client)
+                            ),
                         )
                     except Exception:
                         emit_tool_diagnostic(on_diagnostic, "decisions", "request", "api_failed", started)
@@ -488,7 +498,11 @@ class AsyncDecisionsToolRunner:
                     try:
                         decision = await client.decisions.create(
                             **run.request(observation, candidates),
-                            extra_headers=rotated_idempotency_headers(client, None) if step > 0 else None,
+                            extra_headers=(
+                                rotated_idempotency_headers(client, None)
+                                if step > 0
+                                else suppress_implicit_idempotency_headers(client)
+                            ),
                         )
                     except Exception:
                         emit_tool_diagnostic(on_diagnostic, "decisions", "request", "api_failed", started)

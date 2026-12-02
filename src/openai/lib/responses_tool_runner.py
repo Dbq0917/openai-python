@@ -38,7 +38,13 @@ from .computer import (
     _valid_native_message,
     _valid_native_reasoning,
 )
-from ._tool_lifecycle import CloseStatus, ToolLifecycle, invoke, rotated_idempotency_headers
+from ._tool_lifecycle import (
+    CloseStatus,
+    ToolLifecycle,
+    invoke,
+    rotated_idempotency_headers,
+    suppress_implicit_idempotency_headers,
+)
 from ..types.responses import (
     Response,
     ResponseComputerToolCall,
@@ -2003,8 +2009,12 @@ class ResponsesToolRunner:
                     headers = rotated_idempotency_headers(
                         request_client, cast(Headers | None, request.get("extra_headers"))
                     )
-                    if headers is not None:
-                        cast(dict[str, object], request)["extra_headers"] = headers
+                else:
+                    headers = suppress_implicit_idempotency_headers(
+                        request_client, cast(Headers | None, request.get("extra_headers"))
+                    )
+                if headers is not None:
+                    cast(dict[str, object], request)["extra_headers"] = headers
                 compact = run.context_snapshot()
                 if compact is not None:
                     assert run.context_budget is not None and "compact" in run.context_budget
@@ -2491,8 +2501,12 @@ class AsyncResponsesToolRunner:
                     headers = rotated_idempotency_headers(
                         request_client, cast(Headers | None, request.get("extra_headers"))
                     )
-                    if headers is not None:
-                        cast(dict[str, object], request)["extra_headers"] = headers
+                else:
+                    headers = suppress_implicit_idempotency_headers(
+                        request_client, cast(Headers | None, request.get("extra_headers"))
+                    )
+                if headers is not None:
+                    cast(dict[str, object], request)["extra_headers"] = headers
                 compact = run.context_snapshot()
                 if compact is not None:
                     assert run.context_budget is not None and "compact" in run.context_budget

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from threading import Lock
 from typing_extensions import Literal, TypedDict
 
-from .._types import Headers
+from .._types import Omit, Headers
 from .._base_client import _merge_headers
 
 if TYPE_CHECKING:
@@ -22,6 +22,15 @@ def rotated_idempotency_headers(client: OpenAI | AsyncOpenAI, extra: Headers | N
         **{name: value for name, value in headers.items() if name.lower() != "idempotency-key"},
         "Idempotency-Key": f"stainless-python-retry-{uuid4()}",
     }
+
+
+def suppress_implicit_idempotency_headers(client: OpenAI | AsyncOpenAI, extra: Headers | None = None) -> Headers:
+    """Keep runner-controlled calls opted out of SDK-generated retry keys."""
+    headers = dict(extra) if extra is not None else {}
+    effective = _merge_headers(client._custom_headers, headers)
+    if any(name.lower() == "idempotency-key" for name in effective):
+        return headers
+    return {**headers, "Idempotency-Key": Omit()}
 
 
 def callable_flavor(method: Callable[..., object]) -> bool | None:

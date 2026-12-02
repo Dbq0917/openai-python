@@ -268,6 +268,7 @@ def sync__init__(
             workload_identity=subject_token_identity, _use_httpx2=_sdk_client.is_httpx2_sync_client(self._client)
         )
     self._default_stream_cls = _sdk_client.Stream
+    self._idempotency_header = "Idempotency-Key"
 
 
 def sync_send_with_auth_retry(
@@ -734,6 +735,7 @@ def async__init__(
             workload_identity=subject_token_identity, _use_httpx2=_sdk_client.is_httpx2_async_client(self._client)
         )
     self._default_stream_cls = _sdk_client.AsyncStream
+    self._idempotency_header = "Idempotency-Key"
 
 
 async def async_send_with_auth_retry(

@@ -5,6 +5,7 @@ import json
 import math
 import time
 import uuid
+import hashlib
 import email
 import asyncio
 import inspect
@@ -111,6 +112,16 @@ from ._legacy_response import LegacyAPIResponse
 
 log: logging.Logger = logging.getLogger(__name__)
 log.addFilter(SensitiveHeadersFilter())
+
+
+def _idempotency_default(value: object) -> object:
+    if isinstance(value, pydantic.BaseModel):
+        if hasattr(value, "model_dump"):
+            return value.model_dump(mode="json", by_alias=True)
+        return value.dict(by_alias=True)
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return str(value)
 
 
 class _RequestBodyReplay:
@@ -537,17 +548,22 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         custom_headers = options.headers or {}
         headers_dict = _merge_headers(self._auth_headers(options.security), self.default_headers, custom_headers)
         self._validate_headers(headers_dict, custom_headers)
+        lower_custom_headers = [header.lower() for header in custom_headers]
 
         # headers are case-insensitive while dictionaries are not.
         headers = httpx2.Headers(headers_dict)
 
         idempotency_header = self._idempotency_header
-        if idempotency_header and options.idempotency_key and idempotency_header not in headers:
+        if (
+            idempotency_header
+            and options.idempotency_key
+            and idempotency_header.lower() not in lower_custom_headers
+            and idempotency_header not in headers
+        ):
             headers[idempotency_header] = options.idempotency_key
 
         # Don't set these headers if they were already set or removed by the caller. We check
         # `custom_headers`, which can contain `Omit()`, instead of `headers` to account for the removal case.
-        lower_custom_headers = [header.lower() for header in custom_headers]
         if "x-stainless-retry-count" not in lower_custom_headers:
             headers["x-stainless-retry-count"] = str(retries_taken)
         if "x-stainless-read-timeout" not in lower_custom_headers:
@@ -968,8 +984,39 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
         log.debug("Not retrying")
         return False
 
-    def _idempotency_key(self) -> str:
-        return f"stainless-python-retry-{uuid.uuid4()}"
+    def _idempotency_key(self, options: FinalRequestOptions | None = None) -> str:
+        if options is None:
+            return f"stainless-python-retry-{uuid.uuid4()}"
+
+        json_data = options.json_data
+        if options.extra_json is not None:
+            if json_data is None:
+                json_data = cast(Body, options.extra_json)
+            elif is_mapping(json_data):
+                json_data = _merge_mappings(json_data, options.extra_json)
+
+        if json_data is None and options.content is None and options.files is None:
+            return f"stainless-python-retry-{uuid.uuid4()}"
+
+        fingerprint = {
+            "method": options.method.upper(),
+            "url": options.url,
+            "params": options.params,
+            "body": json_data,
+            "content": options.content if isinstance(options.content, (bytes, bytearray)) else None,
+            "files": options.files is not None,
+        }
+        try:
+            serialized = json.dumps(
+                fingerprint,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=_idempotency_default,
+            )
+        except (TypeError, ValueError):
+            return f"stainless-python-retry-{uuid.uuid4()}"
+        return f"openai-python-{hashlib.sha256(serialized.encode()).hexdigest()}"
 
 
 class _DefaultHttpxClient(httpx2.Client):
@@ -1153,7 +1200,7 @@ class SyncAPIClient(BaseClient[httpx2.Client, Stream[Any]]):
         input_options = model_copy(options)
         if input_options.idempotency_key is None and input_options.method.lower() != "get":
             # ensure the idempotency key is reused between requests
-            input_options.idempotency_key = self._idempotency_key()
+            input_options.idempotency_key = self._idempotency_key(input_options)
 
         response: httpx2.Response | None = None
         max_retries = input_options.get_max_retries(self.max_retries)
@@ -1776,7 +1823,7 @@ class AsyncAPIClient(BaseClient[httpx2.AsyncClient, AsyncStream[Any]]):
         input_options = model_copy(options)
         if input_options.idempotency_key is None and input_options.method.lower() != "get":
             # ensure the idempotency key is reused between requests
-            input_options.idempotency_key = self._idempotency_key()
+            input_options.idempotency_key = self._idempotency_key(input_options)
 
         response: httpx2.Response | None = None
         max_retries = input_options.get_max_retries(self.max_retries)
