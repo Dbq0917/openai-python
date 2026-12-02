@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.62.3](https://github.com/openai/openai-python/compare/v3.62.2...v3.62.3) (2026-12-02)
+
+
+### Chores
+
+* **api:** clarify blocking agent context compaction ([#4361](https://github.com/openai/openai-python/issues/4361)) ([f0ec4f9](https://github.com/openai/openai-python/commit/f0ec4f94f93a110a72b8c991fd1f3155322bf957))
+
 ## [3.62.2](https://github.com/openai/openai-python/compare/v3.62.1...v3.62.2) (2026-12-02)
 
 
