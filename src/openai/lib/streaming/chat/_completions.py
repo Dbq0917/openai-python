@@ -33,11 +33,13 @@ from ..._parsing import (
     maybe_parse_content,
     parse_chat_completion,
     get_input_tool_by_name,
+    merge_completion_usage,
     parse_function_tool_arguments,
 )
 from ...._streaming import Stream, AsyncStream
 from ....types.chat import ChatCompletionChunk, ParsedChatCompletion, ChatCompletionToolUnionParam
 from ...._exceptions import LengthFinishReasonError, ContentFilterFinishReasonError
+from ....types.completion_usage import CompletionUsage
 from ....types.chat.chat_completion import Moderation, ChoiceLogprobs
 from ....types.chat.chat_completion_chunk import Choice as ChoiceChunk
 from ....types.chat.completion_create_params import ResponseFormat as ResponseFormatParam
@@ -58,11 +60,16 @@ class ChatCompletionStream(Generic[ResponseFormatT]):
         raw_stream: Stream[ChatCompletionChunk],
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        previous_usage: CompletionUsage | None = None,
     ) -> None:
         self._raw_stream = raw_stream
         self._response = raw_stream.response
         self._iterator = self.__stream__()
-        self._state = ChatCompletionStreamState(response_format=response_format, input_tools=input_tools)
+        self._state = ChatCompletionStreamState(
+            response_format=response_format,
+            input_tools=input_tools,
+            previous_usage=previous_usage,
+        )
 
     def __next__(self) -> ChatCompletionStreamEvent[ResponseFormatT]:
         return self._iterator.__next__()
@@ -139,11 +146,13 @@ class ChatCompletionStreamManager(Generic[ResponseFormatT]):
         *,
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        previous_usage: CompletionUsage | None = None,
     ) -> None:
         self.__stream: ChatCompletionStream[ResponseFormatT] | None = None
         self.__api_request = api_request
         self.__response_format = response_format
         self.__input_tools = input_tools
+        self.__previous_usage = previous_usage
 
     def __enter__(self) -> ChatCompletionStream[ResponseFormatT]:
         raw_stream = self.__api_request()
@@ -152,6 +161,7 @@ class ChatCompletionStreamManager(Generic[ResponseFormatT]):
             raw_stream=raw_stream,
             response_format=self.__response_format,
             input_tools=self.__input_tools,
+            previous_usage=self.__previous_usage,
         )
 
         return self.__stream
@@ -181,11 +191,16 @@ class AsyncChatCompletionStream(Generic[ResponseFormatT]):
         raw_stream: AsyncStream[ChatCompletionChunk],
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        previous_usage: CompletionUsage | None = None,
     ) -> None:
         self._raw_stream = raw_stream
         self._response = raw_stream.response
         self._iterator = self.__stream__()
-        self._state = ChatCompletionStreamState(response_format=response_format, input_tools=input_tools)
+        self._state = ChatCompletionStreamState(
+            response_format=response_format,
+            input_tools=input_tools,
+            previous_usage=previous_usage,
+        )
 
     async def __anext__(self) -> ChatCompletionStreamEvent[ResponseFormatT]:
         return await self._iterator.__anext__()
@@ -262,11 +277,13 @@ class AsyncChatCompletionStreamManager(Generic[ResponseFormatT]):
         *,
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
+        previous_usage: CompletionUsage | None = None,
     ) -> None:
         self.__stream: AsyncChatCompletionStream[ResponseFormatT] | None = None
         self.__api_request = api_request
         self.__response_format = response_format
         self.__input_tools = input_tools
+        self.__previous_usage = previous_usage
 
     async def __aenter__(self) -> AsyncChatCompletionStream[ResponseFormatT]:
         raw_stream = await self.__api_request
@@ -275,6 +292,7 @@ class AsyncChatCompletionStreamManager(Generic[ResponseFormatT]):
             raw_stream=raw_stream,
             response_format=self.__response_format,
             input_tools=self.__input_tools,
+            previous_usage=self.__previous_usage,
         )
 
         return self.__stream
@@ -315,6 +333,7 @@ class ChatCompletionStreamState(Generic[ResponseFormatT]):
         *,
         input_tools: Iterable[ChatCompletionToolUnionParam] | Omit = omit,
         response_format: type[ResponseFormatT] | ResponseFormatParam | Omit = omit,
+        previous_usage: CompletionUsage | None = None,
     ) -> None:
         self.__current_completion_snapshot: ParsedChatCompletionSnapshot | None = None
         self.__choice_event_states: list[ChoiceEventState] = []
@@ -324,6 +343,7 @@ class ChatCompletionStreamState(Generic[ResponseFormatT]):
         self._rich_response_format: type[ResponseFormatT] | Omit = (
             response_format if inspect.isclass(response_format) else omit
         )
+        self._previous_usage = previous_usage
 
     def get_final_completion(self) -> ParsedChatCompletion[ResponseFormatT]:
         """Parse the final completion object.
@@ -363,7 +383,13 @@ class ChatCompletionStreamState(Generic[ResponseFormatT]):
         completion_snapshot = self.__current_completion_snapshot
 
         if completion_snapshot is None:
-            return _convert_initial_chunk_into_snapshot(chunk)
+            initial_snapshot = _convert_initial_chunk_into_snapshot(chunk)
+            if self._previous_usage is not None:
+                initial_snapshot.usage = merge_completion_usage(
+                    self._previous_usage,
+                    initial_snapshot.usage,
+                )
+            return initial_snapshot
 
         for choice in chunk.choices:
             try:
@@ -483,7 +509,11 @@ class ChatCompletionStreamState(Generic[ResponseFormatT]):
 
                         choice_snapshot.logprobs.refusal.extend(choice.logprobs.refusal)
 
-        completion_snapshot.usage = chunk.usage
+        if chunk.usage is not None:
+            completion_snapshot.usage = merge_completion_usage(
+                completion_snapshot.usage,
+                chunk.usage,
+            )
         completion_snapshot.system_fingerprint = chunk.system_fingerprint
         if chunk.moderation is not None:
             completion_snapshot.moderation = cast(

@@ -11,8 +11,12 @@ from inline_snapshot import snapshot
 import openai
 from openai import OpenAI, AsyncOpenAI
 from tests.respx2 import MockRouter
+from openai._types import omit
 from openai._utils import assert_signatures_in_sync
-from openai._compat import PYDANTIC_V1
+from openai._compat import PYDANTIC_V1, model_parse
+from openai.types.chat import ChatCompletion, ChatCompletionChunk, ParsedChatCompletion
+from openai.lib._parsing import parse_chat_completion
+from openai.types.completion_usage import CompletionUsage, CompletionTokensDetails
 
 from ..utils import print_obj
 from ...conftest import base_url
@@ -1015,3 +1019,89 @@ def test_parse_method_in_sync(sync: bool, client: OpenAI, async_client: AsyncOpe
         checking_client.chat.completions.parse,
         exclude_params={"response_format", "stream"},
     )
+
+
+def test_parse_chat_completion_backfills_missing_usage_from_chunks() -> None:
+    old_completion = model_parse(
+        ChatCompletion,
+        {
+            "id": "chatcmpl-old-session",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-test",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "old session answer"},
+                    "logprobs": None,
+                }
+            ],
+            "usage": None,
+        },
+    )
+    parsed_snapshot = parse_chat_completion(
+        response_format=omit,
+        input_tools=omit,
+        chat_completion=old_completion,
+    )
+    assert isinstance(parsed_snapshot, ParsedChatCompletion)
+    assert parsed_snapshot.usage is None
+
+    observed_usage = {
+        "prompt_tokens": 12,
+        "completion_tokens": 6,
+        "total_tokens": 18,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+    }
+    stale_tail_usage = {
+        "prompt_tokens": 12,
+        "completion_tokens": 0,
+        "total_tokens": 12,
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    }
+
+    def chunk(*, usage: dict[str, object] | None = None, with_choice: bool = False) -> ChatCompletionChunk:
+        payload: dict[str, object] = {
+            "id": "chatcmpl-old-session",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "gpt-test",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": None,
+                    "logprobs": None,
+                }
+            ]
+            if with_choice
+            else [],
+        }
+        if usage is not None:
+            payload["usage"] = usage
+        return model_parse(ChatCompletionChunk, payload)
+
+    chunks = [
+        chunk(usage=observed_usage),
+        chunk(with_choice=True),
+        chunk(usage=stale_tail_usage),
+        chunk(usage=observed_usage),
+    ]
+
+    reparsed = parse_chat_completion(
+        response_format=omit,
+        input_tools=omit,
+        chat_completion=parsed_snapshot,
+        source_chunks=chunks,
+    )
+
+    assert reparsed is parsed_snapshot
+    assert reparsed.usage is parsed_snapshot.usage
+    assert reparsed.usage == CompletionUsage(
+        prompt_tokens=12,
+        completion_tokens=6,
+        total_tokens=18,
+        completion_tokens_details=CompletionTokensDetails(reasoning_tokens=2),
+    )
+    assert reparsed.choices[0].message.content == "old session answer"

@@ -10,13 +10,14 @@ import pydantic
 from .._tools import PydanticFunctionTool
 from ..._types import Omit, omit
 from ..._utils import is_dict, is_given
-from ..._compat import PYDANTIC_V1, model_parse_json
+from ..._compat import PYDANTIC_V1, model_dump, model_parse_json
 from ..._models import construct_type_unchecked
 from .._pydantic import is_basemodel_type, to_strict_json_schema, is_dataclass_like_type
 from ...types.chat import (
     ParsedChoice,
     ChatCompletion,
     ParsedFunction,
+    ChatCompletionChunk,
     ParsedChatCompletion,
     ChatCompletionMessage,
     ParsedFunctionToolCall,
@@ -27,6 +28,7 @@ from ...types.chat import (
 )
 from ..._exceptions import LengthFinishReasonError, ContentFilterFinishReasonError
 from ...types.shared_params import FunctionDefinition
+from ...types.completion_usage import CompletionUsage
 from ...types.chat.completion_create_params import ResponseFormat as ResponseFormatParam
 from ...types.chat.chat_completion_message_function_tool_call import Function
 
@@ -38,6 +40,49 @@ ResponseFormatT = TypeVar(
 _default_response_format: None = None
 
 log: logging.Logger = logging.getLogger("openai.lib.parsing")
+
+
+def _merge_monotonic_usage_value(current: object, incoming: object) -> object:
+    if incoming is None:
+        return current
+    if current is None:
+        return incoming
+
+    if isinstance(current, pydantic.BaseModel) and isinstance(incoming, pydantic.BaseModel):
+        current_data = model_dump(current)
+        incoming_data = model_dump(incoming)
+        merged_data = _merge_monotonic_usage_value(current_data, incoming_data)
+        return construct_type_unchecked(value=merged_data, type_=type(current))
+
+    if is_dict(current) and is_dict(incoming):
+        merged: dict[object, object] = dict(current)
+        for key, value in incoming.items():
+            merged[key] = _merge_monotonic_usage_value(merged.get(key), value)
+        return merged
+
+    if (
+        isinstance(current, (int, float))
+        and isinstance(incoming, (int, float))
+        and not isinstance(current, bool)
+        and not isinstance(incoming, bool)
+    ):
+        return max(current, incoming)
+
+    return incoming
+
+
+def merge_completion_usage(
+    current: CompletionUsage | None,
+    incoming: CompletionUsage | None,
+) -> CompletionUsage | None:
+    """Merge streaming usage observations without ever reducing observed usage."""
+    if incoming is None:
+        return current
+    if current is None:
+        return incoming
+
+    merged = _merge_monotonic_usage_value(current, incoming)
+    return construct_type_unchecked(value=merged, type_=CompletionUsage)
 
 
 def is_strict_chat_completion_tool_param(
@@ -98,11 +143,19 @@ def parse_chat_completion(
     response_format: type[ResponseFormatT] | completion_create_params.ResponseFormat | Omit,
     input_tools: Iterable[ChatCompletionToolUnionParam] | Omit,
     chat_completion: ChatCompletion | ParsedChatCompletion[object],
+    source_chunks: Iterable[ChatCompletionChunk] | Omit = omit,
 ) -> ParsedChatCompletion[ResponseFormatT]:
     if is_given(input_tools):
         input_tools = [t for t in input_tools]
     else:
         input_tools = []
+
+    if is_given(source_chunks):
+        for source_chunk in source_chunks:
+            chat_completion.usage = merge_completion_usage(
+                chat_completion.usage,
+                source_chunk.usage,
+            )
 
     choices: list[ParsedChoice[ResponseFormatT]] = []
     for choice in chat_completion.choices:
@@ -163,13 +216,19 @@ def parse_chat_completion(
             )
         )
 
-    return construct_type_unchecked(
+    parsed_completion = construct_type_unchecked(
         type_=ParsedChatCompletion[ResponseFormatT],
         value={
             **chat_completion.to_dict(),
             "choices": choices,
         },
     )
+
+    if isinstance(chat_completion, ParsedChatCompletion):
+        cast(Any, chat_completion).choices = choices
+        return cast(ParsedChatCompletion[ResponseFormatT], chat_completion)
+
+    return parsed_completion
 
 
 def get_input_tool_by_name(

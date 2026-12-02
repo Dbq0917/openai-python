@@ -18,6 +18,7 @@ from inline_snapshot import (
 import openai
 from openai import OpenAI, AsyncOpenAI
 from tests.respx2 import MockRouter
+from openai._types import omit
 from openai._utils import consume_sync_iterator, assert_signatures_in_sync
 from openai._compat import model_copy, model_parse
 from openai.types.chat import ChatCompletionChunk
@@ -1058,6 +1059,139 @@ def test_stream_obfuscation_stays_on_raw_chunks(padding: tuple[str | None, str |
     assert completion.choices[0].message.content == "Hello world"
     assert "obfuscation" not in completion.to_dict()
     assert "obfuscation" not in completion.to_json()
+
+
+def _make_usage_chunk(
+    *,
+    content: str | None = None,
+    finish_reason: str | None = None,
+    usage: dict[str, Any] | None = None,
+    choices: list[dict[str, Any]] | None = None,
+) -> ChatCompletionChunk:
+    if choices is None:
+        delta: dict[str, Any] = {"role": "assistant"} if content is not None else {}
+        if content is not None:
+            delta["content"] = content
+        choices = [
+            {
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+                "logprobs": None,
+            }
+        ]
+
+    payload: dict[str, Any] = {
+        "id": "chatcmpl-usage-regression",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "gpt-test",
+        "choices": choices,
+    }
+    if usage is not None:
+        payload["usage"] = usage
+
+    return model_parse(ChatCompletionChunk, payload)
+
+
+class _FakeChatRawStream:
+    def __init__(self, chunks: list[ChatCompletionChunk], *, fail_after_chunks: bool = False) -> None:
+        self.response = httpx2.Response(200)
+        self._chunks = chunks
+        self._fail_after_chunks = fail_after_chunks
+
+    def __iter__(self) -> Iterator[ChatCompletionChunk]:
+        yield from self._chunks
+        if self._fail_after_chunks:
+            raise RuntimeError("synthetic stream connection lost")
+
+
+def test_stream_usage_is_monotonic_and_carried_into_retry() -> None:
+    observed_usage = {
+        "prompt_tokens": 21,
+        "completion_tokens": 8,
+        "total_tokens": 29,
+        "completion_tokens_details": {"reasoning_tokens": 3},
+    }
+    stale_tail_usage = {
+        "prompt_tokens": 21,
+        "completion_tokens": 0,
+        "total_tokens": 21,
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    }
+
+    state = ChatCompletionStreamState()
+    state.handle_chunk(_make_usage_chunk(content="Hello", usage=observed_usage))
+    state.handle_chunk(_make_usage_chunk(content=" world"))
+    state.handle_chunk(_make_usage_chunk(content="!", finish_reason="stop"))
+    state.handle_chunk(_make_usage_chunk(choices=[], usage=stale_tail_usage))
+    state.handle_chunk(_make_usage_chunk(choices=[], usage=observed_usage))
+
+    snapshot = state.current_completion_snapshot
+    assert snapshot.usage is not None
+    assert snapshot.usage.prompt_tokens == 21
+    assert snapshot.usage.completion_tokens == 8
+    assert snapshot.usage.total_tokens == 29
+    assert snapshot.usage.completion_tokens_details is not None
+    assert snapshot.usage.completion_tokens_details.reasoning_tokens == 3
+    assert snapshot.choices[0].message.content == "Hello world!"
+
+    final_completion = state.get_final_completion()
+    assert final_completion is snapshot
+    assert final_completion.usage is snapshot.usage
+    assert final_completion.usage.completion_tokens == 8
+
+    first_stream = ChatCompletionStream(
+        raw_stream=cast(
+            Any,
+            _FakeChatRawStream(
+                [
+                    _make_usage_chunk(
+                        content="partial",
+                        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    )
+                ],
+                fail_after_chunks=True,
+            ),
+        ),
+        response_format=omit,
+        input_tools=omit,
+    )
+    with pytest.raises(RuntimeError, match="synthetic stream connection lost"):
+        consume_sync_iterator(first_stream)
+
+    counted_usage = first_stream.current_completion_snapshot.usage
+    assert counted_usage is not None
+    assert counted_usage.completion_tokens == 5
+    first_stream.close()
+
+    retry_stream = ChatCompletionStream(
+        raw_stream=cast(
+            Any,
+            _FakeChatRawStream(
+                [
+                    _make_usage_chunk(content="Complete"),
+                    _make_usage_chunk(content=" answer", finish_reason="stop"),
+                    _make_usage_chunk(
+                        choices=[],
+                        usage={"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
+                    ),
+                ]
+            ),
+        ),
+        response_format=omit,
+        input_tools=omit,
+        previous_usage=counted_usage,
+    )
+    with retry_stream:
+        retry_completion = retry_stream.get_final_completion()
+
+    assert retry_completion is retry_stream.current_completion_snapshot
+    assert retry_completion.choices[0].message.content == "Complete answer"
+    assert retry_completion.usage is not None
+    assert retry_completion.usage.prompt_tokens == 10
+    assert retry_completion.usage.completion_tokens == 5
+    assert retry_completion.usage.total_tokens == 15
 
 
 @pytest.mark.respx2(base_url=base_url)
